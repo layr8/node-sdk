@@ -6,6 +6,18 @@ This file starts at 0.2.0. Older versions (0.1.x) are recorded only in git histo
 
 ## [Unreleased]
 
+### Fixed
+
+- **The reconnect loop could end "reconnected" on a dead socket.** When the
+  WebSocket died again while the loop was rejoining its Channels, the close
+  could not start a new loop (one was still running), and with two or more
+  Channels each failed rejoin was swallowed as isolated. The loop then
+  emitted `reconnect` and stopped, leaving the client disconnected with
+  nothing left to dial again. The loop now checks that the socket is still
+  open after the rejoins, and goes round its backoff and dials again when it
+  is not. A rejoin whose `phx_join` write throws already rejected the rejoin;
+  that is now covered by tests.
+
 ## [0.4.12] - 2026-10-27
 
 ### Fixed

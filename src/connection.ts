@@ -743,6 +743,16 @@ export class Connection {
             }
           }
         }
+        // The socket may have died again while the Channels were rejoining.
+        // Its close handler cannot start a new loop (`reconnecting` is still
+        // true), and with 2+ Channels every rejoin failure above was
+        // swallowed, so ending here would announce "reconnected" on a dead
+        // socket that nothing ever dials again. Go round the backoff instead.
+        // The check and the flag flip below run in the same tick, so a close
+        // that lands after them starts a fresh loop of its own.
+        if (!this.socketOpen()) {
+          throw new Error("WebSocket closed during rejoin");
+        }
         this.reconnecting = false;
         this.callbacks.onReconnect?.();
         for (const channel of this.channels.values()) {
@@ -754,9 +764,19 @@ export class Connection {
         }
         return;
       } catch {
-        // dial failed, OR (single-DID) rejoin failed — retry the backoff loop
+        // dial failed, OR (single-DID) rejoin failed, OR the socket died
+        // during the rejoin — retry the backoff loop
       }
     }
+  }
+
+  /**
+   * Whether the current socket is OPEN. A method, not an inline check, so a
+   * read inside `reconnectLoop` is not narrowed by that method's own
+   * `this.ws = null` — `dialImpl` sets the socket from its `open` handler.
+   */
+  private socketOpen(): boolean {
+    return this.ws?.readyState === WebSocket.OPEN;
   }
 
   private rejectPendingRefs(): void {

@@ -6,7 +6,7 @@
 // route by topic to the right Channel; per-DID handlers fire first, with
 // the client-global registry as the fallback.
 
-import { describe, it, expect, afterEach, beforeEach } from "vitest";
+import { describe, it, expect, afterEach, beforeEach, vi } from "vitest";
 import { WebSocketServer, WebSocket as WS } from "ws";
 import { Layr8Client, NotConnectedError, type ErrorHandler } from "../src/index.js";
 import { delay, ephemeralServer, readyUrl } from "./helpers/mock-ws-server.js";
@@ -43,6 +43,18 @@ class MockServer {
    */
   readonly rejectJoinAttempts = new Map<string, number>();
 
+  /**
+   * Kill the socket, with no reply, on the next N phx_join attempts for the
+   * given topic. Used to make the WebSocket die while the reconnect loop is
+   * still rejoining its Channels.
+   */
+  readonly dropOnJoinAttempts = new Map<string, number>();
+
+  /** How many WebSocket connections the server has accepted. */
+  connections = 0;
+  /** Topics joined on the most recent connection, the only one still live. */
+  liveJoinedTopics = new Set<string>();
+
   /** When true, accepted `phx_leave`s get no reply — a node that never answers. */
   silentLeaves = false;
   /**
@@ -55,6 +67,9 @@ class MockServer {
     this.wss = ephemeralServer();
     this.wss.on("connection", (ws: WS) => {
       this.client = ws;
+      this.connections++;
+      const liveJoins = new Set<string>();
+      this.liveJoinedTopics = liveJoins;
       this.sentBeforeClose = null;
       ws.on("close", () => {
         this.sentBeforeClose = this.sent.length;
@@ -70,6 +85,12 @@ class MockServer {
         this.sent.push({ event, topic, payload });
 
         if (event === "phx_join") {
+          const dropsLeft = this.dropOnJoinAttempts.get(topic) ?? 0;
+          if (dropsLeft > 0) {
+            this.dropOnJoinAttempts.set(topic, dropsLeft - 1);
+            ws.terminate();
+            return;
+          }
           const rejectsLeft = this.rejectJoinAttempts.get(topic) ?? 0;
           if (rejectsLeft > 0) {
             this.rejectJoinAttempts.set(topic, rejectsLeft - 1);
@@ -80,6 +101,7 @@ class MockServer {
             return;
           }
           this.joinedTopics.push(topic);
+          liveJoins.add(topic);
           joinRefs.set(topic, joinRef);
           this.joinLog.push({ topic, joinRef });
           ws.send(JSON.stringify([
@@ -600,6 +622,125 @@ describe("Layr8Client multi-DID — reconnect", () => {
       body: { content: "alice recovered" },
     });
 
+    await client.close();
+  }, 15_000);
+});
+
+/** Reject with a clear message if `p` has not settled within `ms`. */
+function within<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
+  return Promise.race([
+    p,
+    new Promise<T>((_, reject) => setTimeout(() => reject(new Error(`${what}: not within ${ms} ms`)), ms)),
+  ]);
+}
+
+describe("Layr8Client multi-DID — the socket dies again while the Channels rejoin", () => {
+  it("dials again and ends connected with every Channel joined", async () => {
+    // LAYR8-5086: the reconnect loop re-dials, the socket dies while it is
+    // rejoining, and every later rejoin fails. With 2+ Channels each failure
+    // is isolated, so the loop used to announce "reconnect" on the dead
+    // socket and stop: nothing dialed again, and the client stayed down.
+    const client = newClient();
+    await client.connect();
+    const bob = await client.joinDid(BOB, { protocols: ["x"] });
+    await client.joinDid(CAROL, { protocols: ["x"] });
+
+    // Alice rejoins on the new socket, then Bob's rejoin kills it; Carol's
+    // rejoin finds it gone.
+    server.dropOnJoinAttempts.set(`plugins:${BOB}`, 1);
+
+    const events: string[] = [];
+    client.on("disconnect", () => events.push("disconnect"));
+    client.on("reconnect", () => events.push("reconnect"));
+    const reconnected = new Promise<void>((resolve) => client.once("reconnect", resolve));
+    server.dropClient();
+    await within(reconnected, 12_000, "reconnect");
+
+    // The first socket, the one that died during the rejoin, and a third.
+    expect(server.connections).toBe(3);
+    expect([...server.liveJoinedTopics].sort()).toEqual(
+      [`plugins:${ALICE}`, `plugins:${BOB}`, `plugins:${CAROL}`].sort(),
+    );
+    expect(events).toEqual(["disconnect", "disconnect", "reconnect"]);
+
+    await client.send({
+      type: "https://didcomm.org/basicmessage/2.0/message",
+      to: ["did:web:peer"],
+      body: { content: "alice is back" },
+    });
+    await bob.send({
+      type: "https://didcomm.org/basicmessage/2.0/message",
+      to: ["did:web:peer"],
+      body: { content: "bob is back" },
+    });
+
+    await client.close();
+  }, 15_000);
+});
+
+describe("Layr8Client — a rejoin whose write throws", () => {
+  // `Channel.joinImpl` discards the tracked ref when the phx_join write
+  // throws. The rejoin must still settle (reject), or the reconnect loop
+  // would wait on it for good with `reconnecting` left true.
+  function throwOnNextJoinWrite(topic: string) {
+    const realSend = WS.prototype.send;
+    let left = 1;
+    return vi.spyOn(WS.prototype, "send").mockImplementation(function (this: WS, ...args: unknown[]) {
+      const data = args[0];
+      if (left > 0 && typeof data === "string" && data.includes('"phx_join"') && data.includes(`"${topic}"`)) {
+        left--;
+        throw new Error("write failed");
+      }
+      return (realSend as (...a: unknown[]) => void).apply(this, args);
+    });
+  }
+
+  it("single Channel: the loop retries and ends joined", async () => {
+    const client = newClient();
+    await client.connect();
+    const reconnected = new Promise<void>((resolve) => client.once("reconnect", resolve));
+    const spy = throwOnNextJoinWrite(`plugins:${ALICE}`);
+    try {
+      server.dropClient();
+      await within(reconnected, 10_000, "reconnect");
+    } finally {
+      spy.mockRestore();
+    }
+    expect(server.liveJoinedTopics).toEqual(new Set([`plugins:${ALICE}`]));
+    await client.send({
+      type: "https://didcomm.org/basicmessage/2.0/message",
+      to: ["did:web:peer"],
+      body: { content: "alice after a throwing rejoin" },
+    });
+    await client.close();
+  }, 15_000);
+
+  it("several Channels: the loop finishes, and the failed Channel stays unjoined", async () => {
+    const client = newClient();
+    await client.connect();
+    const bob = await client.joinDid(BOB, { protocols: ["x"] });
+    const reconnected = new Promise<void>((resolve) => client.once("reconnect", resolve));
+    const spy = throwOnNextJoinWrite(`plugins:${BOB}`);
+    try {
+      server.dropClient();
+      await within(reconnected, 10_000, "reconnect");
+    } finally {
+      spy.mockRestore();
+    }
+    expect(server.liveJoinedTopics).toEqual(new Set([`plugins:${ALICE}`]));
+    await client.send({
+      type: "https://didcomm.org/basicmessage/2.0/message",
+      to: ["did:web:peer"],
+      body: { content: "alice after bob's throwing rejoin" },
+    });
+    // Multi-DID isolation, as for a rejected rejoin: Bob is not joined.
+    await expect(
+      bob.send({
+        type: "https://didcomm.org/basicmessage/2.0/message",
+        to: ["did:web:peer"],
+        body: { content: "bob" },
+      }),
+    ).rejects.toThrow(NotConnectedError);
     await client.close();
   }, 15_000);
 });
