@@ -636,7 +636,7 @@ function within<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
 
 describe("Layr8Client multi-DID — the socket dies again while the Channels rejoin", () => {
   it("dials again and ends connected with every Channel joined", async () => {
-    // LAYR8-5086: the reconnect loop re-dials, the socket dies while it is
+    // The reconnect loop re-dials, the socket dies while it is
     // rejoining, and every later rejoin fails. With 2+ Channels each failure
     // is isolated, so the loop used to announce "reconnect" on the dead
     // socket and stop: nothing dialed again, and the client stayed down.
