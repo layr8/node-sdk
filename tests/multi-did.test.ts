@@ -745,6 +745,42 @@ describe("Layr8Client — a rejoin whose write throws", () => {
   }, 15_000);
 });
 
+describe("Layr8Client — liveness timers across re-dials", () => {
+  it("leaves no heartbeat or ping interval running after close when the loop dialed more than once", async () => {
+    // Each successful dial starts the heartbeat and WS-ping intervals. A
+    // reconnect loop that dials, fails to rejoin and dials again must not
+    // keep the first dial's intervals: close() only clears the latest ones.
+    const live = new Set<unknown>();
+    const realSetInterval = globalThis.setInterval;
+    const realClearInterval = globalThis.clearInterval;
+    const setSpy = vi.spyOn(globalThis, "setInterval").mockImplementation(((fn: () => void, ms?: number) => {
+      const handle = realSetInterval(fn, ms);
+      if (ms === 30_000 || ms === 25_000) live.add(handle);
+      return handle;
+    }) as typeof setInterval);
+    const clearSpy = vi.spyOn(globalThis, "clearInterval").mockImplementation(((handle?: Parameters<typeof clearInterval>[0]) => {
+      live.delete(handle);
+      realClearInterval(handle);
+    }) as typeof clearInterval);
+    try {
+      const client = newClient();
+      await client.connect();
+      // The first rejoin is rejected, so the loop dials a third socket.
+      server.rejectJoinAttempts.set(`plugins:${ALICE}`, 1);
+      const reconnected = new Promise<void>((resolve) => client.once("reconnect", resolve));
+      server.dropClient();
+      await within(reconnected, 10_000, "reconnect");
+      expect(server.connections).toBe(3);
+      await client.close();
+      expect(live.size).toBe(0);
+    } finally {
+      for (const h of live) realClearInterval(h as Parameters<typeof clearInterval>[0]);
+      setSpy.mockRestore();
+      clearSpy.mockRestore();
+    }
+  }, 15_000);
+});
+
 describe("Layr8Client multi-DID — DidHandle.send", () => {
   it("DidHandle.send writes to the DID's own topic", async () => {
     const client = newClient();

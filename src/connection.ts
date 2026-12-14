@@ -436,6 +436,13 @@ export class Connection {
   private async dialImpl(signal?: AbortSignal): Promise<void> {
     this.refCounter = 0;
 
+    // A successful dial starts the heartbeat and WS-ping intervals. When the
+    // reconnect loop dials again in the same run (a rejoin failed, or the
+    // socket died during the rejoin), the previous dial's intervals would
+    // otherwise keep running beside the new ones, and `close()` clears only
+    // the latest handles, so the old ones outlived the Connection.
+    this.stopLivenessTimers();
+
     // Close any previous WS left over from an earlier (failed) dial
     // attempt in the same reconnect loop. Without this, every backoff
     // iteration that gets past WS.open but fails to rejoin leaves a

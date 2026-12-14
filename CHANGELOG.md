@@ -17,6 +17,10 @@ This file starts at 0.2.0. Older versions (0.1.x) are recorded only in git histo
   open after the rejoins, and goes round its backoff and dials again when it
   is not. A rejoin whose `phx_join` write throws already rejected the rejoin;
   that is now covered by tests.
+- **Heartbeat and ping intervals outlived `close()` after a reconnect that
+  dialed more than once.** Each successful dial started new intervals without
+  stopping the previous dial's, and `close()` cleared only the latest ones.
+  A dial now stops the old intervals first.
 
 ## [0.4.12] - 2026-10-27
 
